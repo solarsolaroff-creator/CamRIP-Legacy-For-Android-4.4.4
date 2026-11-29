@@ -233,11 +233,7 @@ class EditorActivity : AppCompatActivity() {
     private fun export() {
         val p = project ?: return
         if (p.clipUri.isBlank()) { statusText.text = "Сначала импортируйте медиа"; return }
-        if (p.clipType == "image") {
-            exportImage()
-        } else {
-            statusText.text = "Экспорт видео в legacy MVP пока в разработке. Обрезка/фильтр сохранены в проекте."
-        }
+        if (p.clipType == "image") exportImage() else exportVideo()
     }
 
     private fun exportImage() {
@@ -266,5 +262,75 @@ class EditorActivity : AppCompatActivity() {
         } catch (e: Exception) {
             statusText.text = "Ошибка экспорта: ${e.message}"
         }
+    }
+
+    private fun exportVideo() {
+        val p = project ?: return
+        val srcUri = Uri.parse(p.clipUri)
+        val startUs = (startSeek.progress.coerceAtLeast(0)).toLong() * 1000L
+        val endUs = (endSeek.progress.coerceAtLeast(startSeek.progress + 1000)).toLong() * 1000L
+        val outFile = File(cacheDir, "camrip_legacy_${System.currentTimeMillis()}.mp4")
+        try {
+            trimVideoWithMuxer(srcUri, outFile, startUs, endUs)
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, "CamRIP_Legacy_${System.currentTimeMillis()}.mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CamRIP-Legacy")
+            }
+            val outUri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            if (outUri != null) {
+                contentResolver.openOutputStream(outUri)?.use { os -> outFile.inputStream().use { it.copyTo(os) } }
+                statusText.text = "Видео сохранено в галерею (обрезка без перекодирования)"
+            } else {
+                statusText.text = "Не удалось сохранить видео"
+            }
+        } catch (e: Exception) {
+            statusText.text = "Ошибка экспорта видео: ${e.message}"
+        } finally {
+            outFile.delete()
+        }
+    }
+
+    private fun trimVideoWithMuxer(srcUri: Uri, outFile: File, startUs: Long, endUs: Long) {
+        val extractor = android.media.MediaExtractor()
+        extractor.setDataSource(this, srcUri, null)
+        val muxer = android.media.MediaMuxer(outFile.absolutePath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val trackIndexMap = HashMap<Int, Int>()
+        var bufferSize = 1024 * 1024
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(android.media.MediaFormat.KEY_MIME) ?: ""
+            if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                if (format.containsKey(android.media.MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    bufferSize = maxOf(bufferSize, format.getInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE))
+                }
+                extractor.selectTrack(i)
+                trackIndexMap[i] = muxer.addTrack(format)
+            }
+        }
+        if (trackIndexMap.isEmpty()) { extractor.release(); muxer.release(); throw IllegalStateException("Нет аудио/видео дорожек") }
+        muxer.start()
+        val buffer = java.nio.ByteBuffer.allocate(bufferSize)
+        val info = android.media.MediaCodec.BufferInfo()
+        extractor.seekTo(startUs, android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        while (true) {
+            info.offset = 0
+            info.size = extractor.readSampleData(buffer, 0)
+            if (info.size < 0) break
+            val sampleTime = extractor.sampleTime
+            if (sampleTime < 0) break
+            if (sampleTime > endUs) break
+            info.presentationTimeUs = maxOf(0L, sampleTime - startUs)
+            info.flags = extractor.sampleFlags
+            val trackIndex = extractor.sampleTrackIndex
+            val muxTrack = trackIndexMap[trackIndex]
+            if (muxTrack != null && sampleTime >= startUs) {
+                muxer.writeSampleData(muxTrack, buffer, info)
+            }
+            extractor.advance()
+        }
+        muxer.stop()
+        muxer.release()
+        extractor.release()
     }
 }
